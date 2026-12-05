@@ -6,7 +6,7 @@
 
 `POST /v1/cued-release` 的请求示例为 `{"request_id":"R1","draft":"revised","edit_count":1,"reference_screening":"front","display_id":1,"next_screening":"next"}`。办理号、草稿和场次使用已有标识格式。`edit_count` 是非负整数，`display_id` 是投影台分配的正整数。申请受理后所用稿面固定，后续普通草稿编辑仍可办理。旧显示任次、前场串件、已开场的下一场以及同节目再次申请凭现场发行均为资格冲突。
 
-办成的 POST 返回 201。原参复领使用相同状态码及内容。结果包含 `request_id`、`edition`、`program`、`draft`、`edit_count`、`reference_screening`、`display_id`、`next_screening`。`GET /v1/cued-release?request_id=R1` 只查看，办成返回 200 和同一结果，确证拒办返回 409，已受理但结果未明返回 202，未登记的号返回 404。该办理返回 202 时提供 `request_id`，可凭原请求续办。仍欠结果时，涉事翻页、同节目普通发行及指定场首开也可返回 202，已成立的原执仍可复领。
+办成的 POST 返回 201。原参复领使用相同状态码及内容。结果包含 `request_id`、`edition`、`program`、`draft`、`edit_count`、`reference_screening`、`display_id`、`next_screening`。`GET /v1/cued-release?request_id=R1` 只查看，办成返回 200 和同一结果，确证拒办返回 409（保留原错误码与诊断；未知引用的原始 POST 仍返回 404，未登记的号 GET 返回 404），已受理但结果未明返回 202，未登记的号返回 404。该办理返回 202 时提供 `request_id`，可凭原请求续办。同号异参返 409 且查单不推进。仍欠结果时，涉事翻页、同节目普通发行及指定场首开也可返回 202，已成立的原执仍可复领。同一节目至多办成一次凭现场发行；拒办也占用该节目的名额，只有原 `request_id` 的同参复领例外。
 
 发行结论以实际生效的先后为准。翻页或指定场的首开已经在先，后到的裁决不得使该申请生成正式版。已经办成的发行仍约束指定场，即使成功应答丢失或以后另有普通新版。原 `POST /v1/screenings` 首开时可只给 `screening`，也可显式指定办成的版号。待核的指定场尚无可签的首开读单，确定拒办后恢复原接口的资格。首开后的读单按原规则固定。节目查版沿用 `GET /v1/read?program=P`，已裁决采用的正式版进入 `editions` 并成为当时的 `current_edition`。若发版结果未明且无法确定当前版，可返回 202。已签读单与旧版继续按原选择器查询。
 

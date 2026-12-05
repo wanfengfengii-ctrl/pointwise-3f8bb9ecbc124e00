@@ -147,6 +147,163 @@ def seed_case(archive):
     return original, front, revised
 
 
+def cue_cycle(projector, screening='front'):
+    """亮 A 得任次 1，再亮 B，最后重亮 A（同条提示离开再亮算新任次）。"""
+    first = call(projector, '/v1/display', 200,
+                 {'screening': screening, 'turn_id': 'a1', 'cue': 'A'})
+    second = call(projector, '/v1/display', 200,
+                  {'screening': screening, 'turn_id': 'b1', 'cue': 'B'})
+    third = call(projector, '/v1/display', 200,
+                 {'screening': screening, 'turn_id': 'a2', 'cue': 'A'})
+    same('three distinct display turns',
+         len({item['display_id'] for item in (first, second, third)}), 3)
+    return first, second, third
+
+
+def _cued_program(archive, projector, program, reference):
+    """为一个独立节目准备固定读单、投影装妥与一份待发行修订稿。"""
+    materials = [{'material': 'seat', 'words': ['请坐']},
+                 {'material': 'start', 'words': ['开场']}]
+    call(archive, '/v1/programs', 201,
+         {'program': program, 'title': f'节目{program}',
+          'tracks': [{'track': 'oral', 'materials': materials}]})
+    call(archive, '/v1/drafts', 200,
+         {'action': 'create', 'program': program, 'draft': f'{program}-draft'})
+    for cue, material, at in (('A', 'seat', 0), ('B', 'start', 1000)):
+        call(archive, '/v1/drafts', 200,
+             {'action': 'adopt', 'draft': f'{program}-draft', 'cue': cue, 'track': 'oral',
+              'material': material, 'start_ms': at, 'end_ms': at + 1000})
+    edition = call(archive, '/v1/publish', 201,
+                   {'draft': f'{program}-draft'})['edition']
+    call(archive, '/v1/screenings', 200, {'screening': reference, 'edition': edition})
+    read_list = call(archive, '/v1/screenings', 200,
+                     {'screening': reference})['read_list']
+    call(projector, '/v1/display-mount', 200, {'read_list': read_list})
+    call(archive, '/v1/drafts', 200,
+         {'action': 'create', 'program': program, 'draft': f'{program}-revised',
+          'parent_edition': edition})
+    edit_count = call(archive, '/v1/drafts', 200,
+                      {'action': 'move', 'draft': f'{program}-revised', 'cue': 'B',
+                       'start_ms': 1500, 'end_ms': 2500})['edit_count']
+    return edition, edit_count
+
+
+def cued_probe(directory):
+    """在全新库中演练凭现场提示发行的成功、拒办、202 与指定场首开。"""
+    database = directory / 'projector.sqlite'
+    with http_api.make_server(directory / 'archive.sqlite',
+                              projector_url=None) as archive_server, \
+            serving(archive_server) as archive_base:
+        projector_server = make_projector(database, archive_base)
+        with serving(projector_server) as projector:
+            archive_server.projector_url = projector
+
+            # 节目一：旧任次（A 已离开）须被拒，节目查版仍只列原版，指定场可照常开场。
+            original, edit_count = _cued_program(archive_base, projector, 'P', 'front')
+            mounted = call(archive_base, '/v1/screenings', 200,
+                           {'screening': 'front'})
+            first, _second, _third = cue_cycle(projector)
+            body = {'request_id': 'R1', 'draft': 'P-revised', 'edit_count': edit_count,
+                    'reference_screening': 'front', 'display_id': first['display_id'],
+                    'next_screening': 'next'}
+            rejected = call(archive_base, '/v1/cued-release', 409, body)
+            same('stale turn rejected', rejected['error'], 'stale_display_turn')
+            same('stale rejection lookup',
+                 call(archive_base, '/v1/cued-release?request_id=R1', 409)['error'],
+                 'stale_display_turn')
+            before = call(archive_base, '/v1/read?program=P', 200)
+            same('program unchanged after rejection', before['editions'], [original])
+            ordinary = call(archive_base, '/v1/screenings', 200,
+                            {'screening': 'next', 'edition': original})
+            same('ordinary next open after rejection', ordinary['edition'], original)
+            same('old turn receipt retained',
+                 call(projector, f"/v1/display?display_id={first['display_id']}", 200), first)
+            # 同节目再次申请凭现场发行仍为资格冲突。
+            repeat = call(archive_base, '/v1/cued-release', 409, dict(body, request_id='R1B'))
+            same('repeat program application conflicts',
+                 repeat['error'], 'program_cued_release_exists')
+
+            # 节目二：A 仍亮着、下一场尚未首开，凭当前任次办成发行。
+            _p2, edit2 = _cued_program(archive_base, projector, 'P2', 'show2')
+            lit = call(projector, '/v1/display', 200,
+                       {'screening': 'show2', 'turn_id': 's1', 'cue': 'A'})
+            good = {'request_id': 'R2', 'draft': 'P2-revised', 'edit_count': edit2,
+                    'reference_screening': 'show2', 'display_id': lit['display_id'],
+                    'next_screening': 'next2'}
+            result = call(archive_base, '/v1/cued-release', 201, good)
+            cued_edition = result['edition']
+            same('idempotent cued reclaim', call(archive_base, '/v1/cued-release', 201, good),
+                 result)
+            same('cued lookup', call(archive_base, '/v1/cued-release?request_id=R2', 200),
+                 result)
+            after = call(archive_base, '/v1/read?program=P2', 200)
+            same('new edition visible to program lookup', after['current_edition'], cued_edition)
+            same('edition set grew', after['editions'], [_p2, cued_edition])
+            opened = call(archive_base, '/v1/screenings', 200, {'screening': 'next2'})
+            same('omitted edition opens cued edition', opened['edition'], cued_edition)
+            wrong = call(archive_base, '/v1/screenings', 409,
+                         {'screening': 'next2', 'edition': _p2})
+            same('other edition rejected', wrong['error'], 'cued_edition_required')
+
+            # 节目三：投影台暂不可达时返回 202，恢复后同号同参续办办成。
+            _p3, edit3 = _cued_program(archive_base, projector, 'P3', 'show3')
+            lit3 = call(projector, '/v1/display', 200,
+                        {'screening': 'show3', 'turn_id': 't1', 'cue': 'A'})
+            pending_body = {'request_id': 'R3', 'draft': 'P3-revised', 'edit_count': edit3,
+                            'reference_screening': 'show3', 'display_id': lit3['display_id'],
+                            'next_screening': 'next3'}
+            archive_server.projector_url = 'http://127.0.0.1:1'
+            pending = call(archive_base, '/v1/cued-release', 202, pending_body)
+            same('pending carries request id', pending['details']['request_id'], 'R3')
+            same('pending lookup',
+                 call(archive_base, '/v1/cued-release?request_id=R3', 202)['error'],
+                 'result_pending')
+            same('pending blocks ordinary publish',
+                 call(archive_base, '/v1/publish', 202,
+                      {'draft': 'P3-revised'})['error'], 'result_pending')
+            same('pending blocks next open',
+                 call(archive_base, '/v1/screenings', 202,
+                      {'screening': 'next3', 'edition': _p3})['error'], 'result_pending')
+            same('pending blocks program lookup',
+                 call(archive_base, '/v1/read?program=P3', 202)['error'], 'result_pending')
+            # 其他节目与已签读单在待核期间照常。
+            same('other program lookup unaffected',
+                 call(archive_base, '/v1/read?program=P2', 200)['current_edition'],
+                 cued_edition)
+            same('fixed read list unaffected',
+                 call(archive_base, f"/v1/read?read_list={mounted['read_list']}", 200)
+                 ['edition'], original)
+            # 异参返 409，查单不推进。
+            changed = dict(pending_body, display_id=lit3['display_id'] + 1)
+            same('different parameters conflict',
+                 call(archive_base, '/v1/cued-release', 409, changed)['error'],
+                 'request_parameter_conflict')
+            same('lookup still pending',
+                 call(archive_base, '/v1/cued-release?request_id=R3', 202)['details']
+                 ['request_id'], 'R3')
+            # 恢复可达，同号同参续办办成。
+            archive_server.projector_url = projector
+            resumed = call(archive_base, '/v1/cued-release', 201, pending_body)
+            q_cued_edition = resumed['edition']
+            same('resumed next opens new edition',
+                 call(archive_base, '/v1/screenings', 200,
+                      {'screening': 'next3'})['edition'], q_cued_edition)
+            scenario('cued_release_rehearsal',
+                     {'stale_turn': first['display_id'], 'live_turn': lit['display_id'],
+                      'pending_turn': lit3['display_id']},
+                     {'rejected': 'stale_display_turn', 'p2_cued': cued_edition,
+                      'p3_cued': q_cued_edition},
+                     {'rejected': rejected['error'], 'p2_cued': result['edition'],
+                      'p3_cued': resumed['edition']},
+                     {'next2_edition': cued_edition, 'next3_edition': q_cued_edition},
+                     {'next2_edition': opened['edition'],
+                      'next3_edition': resumed['edition']},
+                     ['release/cued.py', 'projection/client.py', 'projection/display.py',
+                      'playback/http_api.py', 'playback/read_lists.py'],
+                     '实显任次新旧有别；每节目至多一次凭现场发行；202 期间锁住同节目发行、'
+                     '节目查版与指定场首开，恢复后同号同参续办。')
+        return q_cued_edition
+
 def probe(directory):
     database = directory / 'projector.sqlite'
     current_path = '/v1/display?screening=front'
@@ -212,10 +369,12 @@ def probe(directory):
 
 
 def serve(directory, host, port):
-    with http_api.make_server(directory / 'archive.sqlite', host=host, port=port) as archive:
+    with http_api.make_server(directory / 'archive.sqlite', host=host, port=port,
+                              projector_url=None) as archive:
         archive_base = base_url(archive)
         projector = make_projector(directory / 'projector.sqlite', archive_base)
         with serving(projector) as projector_base:
+            archive.projector_url = projector_base
             os.environ['CUED_PROJECTOR_URL'] = projector_base
 
             def health(db, query):
@@ -244,6 +403,9 @@ def main():
         if directory is None:
             directory = Path(resources.enter_context(TemporaryDirectory(prefix='oral-projection-')))
         if args.command == 'probe':
+            cued_directory = directory / 'cued'
+            cued_directory.mkdir(parents=True, exist_ok=True)
+            cued_probe(cued_directory)
             probe(directory)
         else:
             serve(directory, args.host, args.port)

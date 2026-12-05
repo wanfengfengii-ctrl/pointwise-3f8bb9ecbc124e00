@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
@@ -22,6 +23,7 @@ from program.intake import intake_program
 from program.materials import MaterialCatalog
 from program.tracks import TrackCatalog
 from release.editions import EditionRepository
+from release.cued import CuedReleaseRepository, get_cued_release, submit_cued_release
 from release.preview import preview_draft
 from release.publish import publish_draft
 from revision.drafts import DraftRepository, create_draft, edit_draft
@@ -52,6 +54,7 @@ def _initialize(database):
         DraftRepository.initialize(db)
         EditHistory.initialize(db)
         EditionRepository.initialize(db)
+        CuedReleaseRepository.initialize(db)
         ScreeningRepository.initialize(db)
         ReadListRepository.initialize(db)
         SavedExcerptStore.initialize(db)
@@ -82,11 +85,13 @@ POST_ROUTES = {
     '/v1/screenings': (200, issue_read_list),
     '/v1/capture': (201, capture_excerpt),
     '/v1/resume': (200, resume_excerpt),
+    '/v1/cued-release': (201, submit_cued_release),
 }
 GET_ROUTES = {
     '/v1/preview': _preview_request,
     '/v1/read': read_program,
     '/v1/original': _original_request,
+    '/v1/cued-release': get_cued_release,
 }
 
 
@@ -121,7 +126,16 @@ def _invalid_constant(value):
     raise invalid(f'Invalid JSON number {value}')
 
 
+def projector_base(server):
+    """投影台地址：优先服务绑定值，其次 CUED_PROJECTOR_URL 环境变量。"""
+    bound = getattr(server, 'projector_url', None)
+    return bound or os.environ.get('CUED_PROJECTOR_URL') or None
+
+
 class ArchiveHandler(BaseHTTPRequestHandler):
+    def projector_base(self):
+        return projector_base(self.server)
+
     def do_GET(self):
         self._handle(write=False)
 
@@ -165,7 +179,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
             with closing(_connect(self.server.database)) as db, db:
                 db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-                result = handler(db, args)
+                if handler is submit_cued_release:
+                    status, result = handler(db, args, self.projector_base())
+                else:
+                    result = handler(db, args)
         except ArchiveError as error:
             status, result = error.status, error.result()
         except sqlite3.OperationalError as error:
@@ -192,22 +209,23 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
 
 class ArchiveServer(ThreadingHTTPServer):
-    def __init__(self, address, database):
+    def __init__(self, address, database, projector_url=None):
         self.database = database
+        self.projector_url = projector_url
         super().__init__(address, ArchiveHandler)
 
 
-def make_server(database, host='127.0.0.1', port=0):
+def make_server(database, host='127.0.0.1', port=0, projector_url=None):
     if str(database) in ('', ':memory:'):
         raise ValueError('The archive needs a database file shared by request connections')
     database = Path(database).resolve()
     _initialize(database)
-    return ArchiveServer((host, port), database)
+    return ArchiveServer((host, port), database, projector_url)
 
 
 @contextmanager
-def running_server(database):
-    with make_server(database) as server:
+def running_server(database, projector_url=None):
+    with make_server(database, projector_url=projector_url) as server:
         worker = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
         worker.start()
         try:

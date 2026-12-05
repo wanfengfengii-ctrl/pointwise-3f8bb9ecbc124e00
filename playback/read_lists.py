@@ -54,8 +54,15 @@ class ReadListRepository:
 def issue_read_list(db, request):
     fields(request, ('screening',), ('edition',))
     screening_id = identifier(request['screening'], 'screening')
-    if 'edition' in request:
-        screening = open_screening(db, screening_id, request['edition'])
+    # 延迟导入以避开 release 与 playback 包之间的循环依赖。
+    from release.cued import enforce_next_screening
+
+    cued_edition = enforce_next_screening(db, screening_id, request.get('edition'))
+    if cued_edition is None:
+        if 'edition' in request:
+            screening = open_screening(db, screening_id, request['edition'])
+        else:
+            screening = ScreeningRepository(db).get(screening_id)
     else:
         screening = ScreeningRepository(db).get(screening_id)
     edition = EditionRepository(db).get(screening.edition)
@@ -74,7 +81,11 @@ def read_program(db, request):
     if 'program' in request:
         if 'cue' in request:
             raise invalid('A program status lookup has no playback position')
-        return editions.status(identifier(request['program'], 'program'))
+        program = identifier(request['program'], 'program')
+        # 凭现场发行结果未明且无法确定当前版时，让到 202。
+        from release.cued import require_program_unsettled
+        require_program_unsettled(db, program)
+        return editions.status(program)
 
     read_list = None
     if 'read_list' in request:
